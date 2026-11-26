@@ -1,0 +1,16 @@
+services:
+  api:
+    build: .
+    container_name: topic-calibration-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - topic-data:/srv/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  topic-data:
