@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """端到端实测脚本：直接对运行中的 uvicorn 发 HTTP 请求，打印关键结果。"""
 import json
+import os
+import urllib.error
 import urllib.request
 
-BASE = "http://127.0.0.1:8000"
+BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
 def call(method, path, body=None, expect=None):
@@ -107,4 +109,111 @@ call("POST", "/orders", bad_weight, 422)
 
 # 8) 404
 call("GET", "/orders/ord_notexist", expect=404)
+
+# ------------------------------------------------------------------ 停用词试算
+TRIAL_ORDER = {
+    "vocabulary": ["赛事", "活动", "时政", "经济", "文化"],
+    "new_topics": [
+        {"id": "N1", "weights": [0, 0, 600, 300, 100]},
+        {"id": "N2", "weights": [0, 0, 100, 700, 200]},
+        {"id": "N3", "weights": [0, 0, 250, 250, 500]},
+        {"id": "N4", "weights": [400, 400, 100, 50, 50]},
+    ],
+    "old_topics": [
+        {"id": "O1", "weights": [0, 0, 650, 300, 50]},
+        {"id": "O2", "weights": [0, 0, 150, 700, 150]},
+        {"id": "O3", "weights": [0, 0, 200, 300, 500]},
+        {"id": "O4", "weights": [450, 400, 100, 50, 0]},
+    ],
+    "new_article_counts": {"N1": 120, "N2": 80, "N3": 60, "N4": 40},
+    "old_topic_ids_to_sum": ["O1", "O2"],
+    "similarity_threshold": 500,
+    "locks": [],
+}
+TRIAL_SAMPLES = [
+    {"id": "S1", "weights": [200, 200, 300, 250, 50],
+     "verified_new_topic_id": "N1", "must_correct": True},
+    {"id": "S2", "weights": [0, 0, 100, 800, 100],
+     "verified_new_topic_id": "N2", "must_correct": False},
+    {"id": "S3", "weights": [200, 150, 250, 250, 150],
+     "verified_new_topic_id": "N3", "must_correct": True},
+    {"id": "S4", "weights": [0, 0, 150, 700, 150],
+     "verified_new_topic_id": "N2", "must_correct": False},
+    {"id": "S5", "weights": [400, 250, 100, 200, 50],
+     "verified_new_topic_id": "N4", "must_correct": False},
+]
+
+print("\n=== 停用词试算 ===")
+code, trial_order = call("POST", "/orders", TRIAL_ORDER, 201)
+toid = trial_order["id"]
+
+# 未采用前，分栏程序查到未就绪（409）
+code, not_ready = call("GET", f"/orders/{toid}/adopted-wordlist", expect=409)
+print("  分栏程序/未采用:", not_ready["detail"]["message"])
+
+# 整批替换样稿
+code, batch = call("PUT", f"/orders/{toid}/samples", {"samples": TRIAL_SAMPLES}, 200)
+print("  新批次:", batch["batch"]["id"], "序号", batch["batch"]["seq"])
+
+# 试算
+code, trial = call("POST", f"/orders/{toid}/stopword-trials", expect=201)
+res = trial["result"]
+print("  有解:", res["feasible"], "| 建议屏蔽词:", res["blocked_terms"],
+      "| 最少词数:", res["min_required_terms"])
+for s in res["samples"]:
+    b, a = s["before"], s["after"]
+    print(f"    {s['id']}: 前 {b['assigned_topic_id']}"
+          f"{'(人工)' if b['manual_review'] else ''} -> 后 {a['assigned_topic_id']}"
+          f" | 核实 {s['verified_new_topic_id']} | 后判定正确 {a['correct']}")
+print("  前后汇总:", res["before_summary"], "->", res["after_summary"])
+
+# 采用
+tid = trial["trial_id"]
+code, adopted = call("POST", f"/orders/{toid}/stopword-trials/{tid}/adopt", expect=200)
+print("  已采用屏蔽词:", adopted["blocked_terms"])
+
+code, wordlist = call("GET", f"/orders/{toid}/adopted-wordlist", expect=200)
+print("  分栏程序/已就绪:", wordlist["ready"], wordlist["blocked_terms"])
+
+# 换批（样稿完全相同）-> 旧试算失去采用资格、已采用词表作废
+code, batch2 = call("PUT", f"/orders/{toid}/samples", {"samples": TRIAL_SAMPLES}, 200)
+print("  换批为新批次:", batch2["batch"]["id"] != trial["batch_id"])
+code, stale = call("POST", f"/orders/{toid}/stopword-trials/{tid}/adopt", expect=409)
+print("  旧试算采用:", stale["detail"][:34])
+code, not_ready2 = call("GET", f"/orders/{toid}/adopted-wordlist", expect=409)
+print("  分栏程序/换批后:", not_ready2["detail"]["message"])
+
+# 重新试算并可采用
+code, trial2 = call("POST", f"/orders/{toid}/stopword-trials", expect=201)
+call("POST", f"/orders/{toid}/stopword-trials/{trial2['trial_id']}/adopt", expect=200)
+print("  新批次重新试算并采用成功")
+
+# 无解试算：需 19 个词，超过 18 上限
+CAP_ORDER = {
+    "vocabulary": [f"w{i}" for i in range(20)],
+    "new_topics": [
+        {"id": "N1", "weights": [49] * 19 + [69]},
+        {"id": "N2", "weights": [50] * 18 + [51] + [49]},
+    ],
+    "old_topics": [
+        {"id": "O1", "weights": [49] * 19 + [69]},
+        {"id": "O2", "weights": [50] * 18 + [51] + [49]},
+    ],
+    "new_article_counts": {"N1": 10, "N2": 20},
+    "old_topic_ids_to_sum": ["O1"],
+    "similarity_threshold": 0,
+    "locks": [],
+}
+CAP_SAMPLES = [{"id": "C1", "weights": [50] * 20,
+                "verified_new_topic_id": "N1", "must_correct": True}]
+code, cap_order = call("POST", "/orders", CAP_ORDER, 201)
+code, cap_trial = call(
+    "POST", f"/orders/{cap_order['id']}/stopword-trials",
+    {"samples": CAP_SAMPLES}, 201,
+)
+cap = cap_trial["result"]
+print("  无解试算:", cap["feasible"], "|", cap["reason_code"],
+      "| 最少需要:", cap["min_required_terms"], "个词")
+print("  说明:", cap["reason"])
+
 print("全部端到端调用完成。")

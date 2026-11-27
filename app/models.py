@@ -65,9 +65,57 @@ class Lock(BaseModel):
     old_topic_id: str = Field(..., min_length=1)
 
 
+MAX_BATCH_SAMPLES = 60
+TRIAL_MAX_BLOCKED_TERMS = 18
+
+# /docs 可直接试用的停用词试算示例。
+# 需先建一张用 EXAMPLE_TRIAL_ORDER_PAYLOAD 创建的核定单，再把 EXAMPLE_TRIAL_SAMPLES
+# 作为该单的样稿批次。两词“赛事”“活动”各自单独屏蔽都能让全部指定稿归对，
+# 按“优先词表靠前”的取舍规则应选“赛事”；S1 原判定在 N1 与 N4 同分，交人工。
+VOCAB_5 = ["赛事", "活动", "时政", "经济", "文化"]
+EXAMPLE_TRIAL_ORDER_PAYLOAD: dict = {
+    "vocabulary": VOCAB_5,
+    "new_topics": [
+        {"id": "N1", "weights": [0, 0, 600, 300, 100]},
+        {"id": "N2", "weights": [0, 0, 100, 700, 200]},
+        {"id": "N3", "weights": [0, 0, 250, 250, 500]},
+        {"id": "N4", "weights": [400, 400, 100, 50, 50]},
+    ],
+    "old_topics": [
+        {"id": "O1", "weights": [0, 0, 650, 300, 50]},
+        {"id": "O2", "weights": [0, 0, 150, 700, 150]},
+        {"id": "O3", "weights": [0, 0, 200, 300, 500]},
+        {"id": "O4", "weights": [450, 400, 100, 50, 0]},
+    ],
+    "new_article_counts": {"N1": 120, "N2": 80, "N3": 60, "N4": 40},
+    "old_topic_ids_to_sum": ["O1", "O2"],
+    "similarity_threshold": 500,
+    "locks": [],
+}
+
+EXAMPLE_TRIAL_SAMPLES: list[dict] = [
+    {"id": "S1", "weights": [200, 200, 300, 250, 50], "verified_new_topic_id": "N1",
+     "must_correct": True},
+    {"id": "S2", "weights": [0, 0, 100, 800, 100], "verified_new_topic_id": "N2",
+     "must_correct": False},
+    {"id": "S3", "weights": [200, 150, 250, 250, 150], "verified_new_topic_id": "N3",
+     "must_correct": True},
+    {"id": "S4", "weights": [0, 0, 150, 700, 150], "verified_new_topic_id": "N2",
+     "must_correct": False},
+    {"id": "S5", "weights": [400, 250, 100, 200, 50], "verified_new_topic_id": "N4",
+     "must_correct": False},
+]
+
+
 class OrderCreate(BaseModel):
     model_config = ConfigDict(
-        json_schema_extra={"examples": [EXAMPLE_CREATE_PAYLOAD, EXAMPLE_INFEASIBLE_PAYLOAD]}
+        json_schema_extra={
+            "examples": [
+                EXAMPLE_CREATE_PAYLOAD,
+                EXAMPLE_INFEASIBLE_PAYLOAD,
+                EXAMPLE_TRIAL_ORDER_PAYLOAD,
+            ]
+        }
     )
 
     vocabulary: list[str] = Field(..., min_length=1, description="两版共用词表")
@@ -164,3 +212,43 @@ class LockReplaceRequest(BaseModel):
         if len(set(lock_old)) != len(lock_old):
             raise ValueError("一个旧版主题只能出现在一条锁定中")
         return self
+
+
+# ---------------------------------------------------------------- 停用词试算
+class TrialSampleInput(BaseModel):
+    id: str = Field(..., min_length=1, description="样稿唯一标识")
+    weights: list[int] = Field(
+        ...,
+        description="按单内词表顺序排列的词权重；非负整数，合计必须等于 1000",
+    )
+    verified_new_topic_id: str = Field(..., min_length=1, description="核实后的新版主题 id")
+    must_correct: bool = Field(
+        default=False, description="是否属于必须纠正的稿件（true 时必须归对主题）"
+    )
+
+    @field_validator("weights")
+    @classmethod
+    def _check_non_negative(cls, v: list[int]) -> list[int]:
+        if any(w < 0 for w in v):
+            raise ValueError("词权重必须为非负整数")
+        return v
+
+
+class StopwordTrialRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"examples": [{"samples": EXAMPLE_TRIAL_SAMPLES}]}
+    )
+
+    samples: list[TrialSampleInput] = Field(
+        ..., min_length=1, description=f"整批样稿（至多 {MAX_BATCH_SAMPLES} 篇）"
+    )
+
+    @model_validator(mode="after")
+    def _check_samples(self) -> "StopwordTrialRequest":
+        if len(self.samples) > MAX_BATCH_SAMPLES:
+            raise ValueError(f"每批样稿至多 {MAX_BATCH_SAMPLES} 篇")
+        ids = [s.id for s in self.samples]
+        if len(set(ids)) != len(ids):
+            raise ValueError("样稿 id 不能重复")
+        return self
+

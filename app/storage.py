@@ -29,6 +29,37 @@ CREATE TABLE IF NOT EXISTS orders (
     rejection_reason TEXT,
     solution         TEXT
 );
+
+-- 样稿批次：每次整批替换生成新批次（即使内容与上一批相同）。
+CREATE TABLE IF NOT EXISTS sample_batches (
+    id          TEXT PRIMARY KEY,
+    order_id    TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    samples     TEXT NOT NULL,
+    replaced_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_batches_order_id ON sample_batches(order_id);
+
+-- 试算记录：绑定其生成时的批次，批次一旦被替换即失去采用资格。
+CREATE TABLE IF NOT EXISTS stopword_trials (
+    id         TEXT PRIMARY KEY,
+    order_id   TEXT NOT NULL,
+    batch_id   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    feasible   INTEGER NOT NULL,
+    result     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trials_order_id ON stopword_trials(order_id);
+
+-- 当前已采用的词表：每个核定单至多一条，换批时删除。
+CREATE TABLE IF NOT EXISTS adopted_wordlists (
+    order_id     TEXT PRIMARY KEY,
+    batch_id     TEXT NOT NULL,
+    trial_id     TEXT NOT NULL,
+    blocked_terms TEXT NOT NULL,
+    adopted_at   TEXT NOT NULL
+);
 """
 
 
@@ -42,7 +73,8 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
 
 def init_db(db_path: Path | None = None) -> None:
     with _connect(db_path) as conn:
-        conn.execute(_SCHEMA)
+        # executescript 允许一次执行多条 DDL。
+        conn.executescript(_SCHEMA)
 
 
 def new_order_id() -> str:
@@ -134,4 +166,167 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "feasible": bool(row["feasible"]),
         "rejection_reason": row["rejection_reason"],
         "solution": json.loads(row["solution"]) if row["solution"] else None,
+    }
+
+
+# ---------------------------------------------------------------- 样稿批次
+
+def create_batch(
+    order_id: str,
+    samples: list[dict[str, Any]],
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """整批替换样稿：作废旧批次、清空已采用词表，再写入新批次。"""
+    now = _now()
+    batch_id = "bat_" + uuid.uuid4().hex[:12]
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS m FROM sample_batches WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+        seq = int(row["m"]) + 1
+        # 旧批次标记为已替换（保留审计痕迹），但不再有采用资格。
+        conn.execute(
+            "UPDATE sample_batches SET replaced_at = ? WHERE order_id = ? AND replaced_at IS NULL",
+            (now, order_id),
+        )
+        # 换批即让已采用的词表失效，分栏程序应回到“未就绪”。
+        conn.execute("DELETE FROM adopted_wordlists WHERE order_id = ?", (order_id,))
+        conn.execute(
+            "INSERT INTO sample_batches (id, order_id, seq, created_at, samples)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (batch_id, order_id, seq, now, json.dumps(samples, ensure_ascii=False)),
+        )
+    return {
+        "id": batch_id,
+        "order_id": order_id,
+        "seq": seq,
+        "created_at": now,
+        "samples": samples,
+        "replaced_at": None,
+    }
+
+
+def get_current_batch(order_id: str, db_path: Path | None = None) -> dict[str, Any] | None:
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM sample_batches WHERE order_id = ? AND replaced_at IS NULL"
+            " ORDER BY seq DESC LIMIT 1",
+            (order_id,),
+        ).fetchone()
+    return _batch_row(row) if row else None
+
+
+def get_batch(batch_id: str, db_path: Path | None = None) -> dict[str, Any] | None:
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM sample_batches WHERE id = ?", (batch_id,)
+        ).fetchone()
+    return _batch_row(row) if row else None
+
+
+def _batch_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "order_id": row["order_id"],
+        "seq": row["seq"],
+        "created_at": row["created_at"],
+        "samples": json.loads(row["samples"]),
+        "replaced_at": row["replaced_at"],
+    }
+
+
+# ---------------------------------------------------------------- 停用词试算
+
+def save_trial(
+    order_id: str,
+    batch_id: str,
+    feasible: bool,
+    result: dict[str, Any],
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    now = _now()
+    trial_id = "tri_" + uuid.uuid4().hex[:12]
+    with _connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO stopword_trials (id, order_id, batch_id, created_at, feasible, result)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                trial_id,
+                order_id,
+                batch_id,
+                now,
+                1 if feasible else 0,
+                json.dumps(result, ensure_ascii=False),
+            ),
+        )
+    return get_trial(trial_id, db_path)
+
+
+def get_trial(trial_id: str, db_path: Path | None = None) -> dict[str, Any] | None:
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM stopword_trials WHERE id = ?", (trial_id,)
+        ).fetchone()
+    return _trial_row(row) if row else None
+
+
+def list_trials(order_id: str, db_path: Path | None = None) -> list[dict[str, Any]]:
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM stopword_trials WHERE order_id = ? ORDER BY created_at",
+            (order_id,),
+        ).fetchall()
+    return [_trial_row(r) for r in rows]
+
+
+def _trial_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "order_id": row["order_id"],
+        "batch_id": row["batch_id"],
+        "created_at": row["created_at"],
+        "feasible": bool(row["feasible"]),
+        "result": json.loads(row["result"]),
+    }
+
+
+# ---------------------------------------------------------------- 已采用词表
+
+def adopt_trial(
+    order_id: str,
+    batch_id: str,
+    trial_id: str,
+    blocked_terms: list[str],
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    now = _now()
+    with _connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO adopted_wordlists"
+            " (order_id, batch_id, trial_id, blocked_terms, adopted_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                order_id,
+                batch_id,
+                trial_id,
+                json.dumps(blocked_terms, ensure_ascii=False),
+                now,
+            ),
+        )
+    return get_adopted(order_id, db_path)
+
+
+def get_adopted(order_id: str, db_path: Path | None = None) -> dict[str, Any] | None:
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM adopted_wordlists WHERE order_id = ?", (order_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "order_id": row["order_id"],
+        "batch_id": row["batch_id"],
+        "trial_id": row["trial_id"],
+        "blocked_terms": json.loads(row["blocked_terms"]),
+        "adopted_at": row["adopted_at"],
     }
